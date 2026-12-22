@@ -9,6 +9,7 @@
 #include "NativeHalfCodes.h"
 #include "NativeLatchSchedule.h"
 #include "NativePanelScale.h"
+#include "NativeScanUbwc.h"
 #include "NativeScanReturn.h"
 #include "NativeSnapshotPin.h"
 #include "NativeTimedPresent.h"
@@ -75,6 +76,13 @@ extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native
 // underruns seen at a flip; [9] registers that read back differently after the first switch; [10] frames the CPU resized instead (after
 // 0xdead0004: the source and output size the pipe had).
 extern "C" {volatile uint32_t native_panel_scale_stats[11];}
+// Compressed scanout (NativeScanUbwc.h): the setting, from the boot argument ubwc-scanout or a lab image's sysctl, 0 off. Stats: [0] 0 never
+// on, 1 ready, 2 has shown a frame, 0xdead000n refused (n: 1 no safe load, or phase1-obs, 2 mapping, 3 a load was refused, 4 not a UBWC 4
+// decoder, 5 the pipe is not as the boot loader leaves it, 6 a global register did not take its value, 7 decoder errors, 8 the check saw another picture with this value); [1] the decoder's
+// version; [2] to [4] the global registers as found; [5] compressed frames; [6] switches on or off; what the compositor's driver heard: [7]
+// shown, [8] not now, [9] never; [10] frames that showed the surface's older picture; [11] flips that found a decoder error and [12] the last
+// one; [13] global registers found changed; [14] underruns while on (without the scaler, which counts its own); [15] snapshots refused.
+extern "C" {volatile uint32_t native_scan_ubwc_setting,native_scan_ubwc_stats[16];}
 // Direct scanout v3 (40 u64, backward-compatible prefix [0..34] with v2):
 // [0]=3; [19..25] active confirmed intervals in units of period; [26..30] 5 paths;
 // [31] first confirmations; [32] rate changes; [33] invalid clock intervals;
@@ -559,9 +567,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
     // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
     // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;};
+    // scan: the address the pipe got last. twin: the surface's compressed copy, if it is mapped behind the surface (at twinAt), held.
+    struct DirectSlot {
+        OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical,midPhysical,lastPhysical;
+        uint32_t scan,twinAt;uint64_t twin;native_scan_ubwc::Memory twinMemory;native_scan_ubwc::Layout layout;
+    };
     static constexpr unsigned kDirectSlots=4;
     DirectSlot directSlots[kDirectSlots]={};
+    // shownSlot and pendingSlot follow the swaps, which can be cancelled or give way to the boot memory while the pipe still reads a slot.
+    native_scan_ubwc::PipeSlots pipeSlots={};
+    bool flushPending() const {return mdp && (mdp[kCtlFlush/4]&directFlush);}
+    bool pipeReads(int slot) const {return pipeSlots.reads(1u<<slot,flushPending());}
     IOMemoryMap *mdpMap=nullptr;
     volatile uint32_t *mdp=nullptr;
     uint64_t *directPages=nullptr;
@@ -640,7 +656,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     const char *scanReach(int entry) const {
         if(entry<0 || entry>=int(kDirectSlots))return nullptr;
-        if(!directBoot && mdp && directSlots[entry].iova && mdp[(directVig[0]+0x14)/4]==directSlots[entry].iova)
+        if(!directBoot && mdp && directSlots[entry].iova && mdp[(directVig[0]+0x14)/4]==directSlots[entry].scan)
             return "VIG0 active IOVA scans the page";
         if(entry==shownSlot)return "shownSlot scans the page";
         if(entry==pendingSlot)return "pendingSlot armed for latch";
@@ -785,7 +801,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         panelScale=made;st[0]=1;*size=src;
     }
     // The flip with a scaler: the picture's frames through it, the boot loader's memory (panel size) without it.
-    void flipScaled(uint32_t iova,uint32_t stride) {
+    void flipScaled(uint32_t iova,uint32_t stride,const native_scan_ubwc::Layout *twin,uint32_t twinAt) {
         namespace nps=native_panel_scale;
         PanelScale &s=*panelScale;volatile uint32_t *st=native_panel_scale_stats;
         const bool want=iova!=bootIova,change=want!=s.active;
@@ -802,6 +818,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             }
         }
         if(want)st[6]=st[6]+1;
+        scanMode(twin,twinAt);
         mdp[kCtlFlush/4]=directFlush;
         __asm__ volatile("dsb sy" ::: "memory");
     }
@@ -919,6 +936,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         pendingE1={};
         latchCoarseWake=false;
         native_legacy_e1_stats[0]=gopSurfaceFence?1ull:0ull;
+        scanStart();
         directOn=true;
         __atomic_store_n(&gDirectDisplay,this,__ATOMIC_RELEASE);
     }
@@ -939,6 +957,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             auto *a=static_cast<BeginArgs *>(a0);
             NativeLegacyDisplay *d=a->display;
             if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
+            // A compressed frame is not in the surface, and nothing here can read it: no picture rather than an old one.
+            if(d->directSlots[d->shownSlot].scan!=d->directSlots[d->shownSlot].iova) {
+                native_scan_ubwc_stats[15]=native_scan_ubwc_stats[15]+1;return kIOReturnSuccess;
+            }
             IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;
             PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
             if(d->panelScale){width=d->panelScale->panel.w;height=d->panelScale->panel.h;}
@@ -997,13 +1019,263 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         args.source->release();
         args.bootMap->release();
     }
-    void flip(uint32_t iova,uint32_t stride) {
+    void flip(uint32_t iova,uint32_t stride,const native_scan_ubwc::Layout *twin=nullptr,uint32_t twinAt=0) {
         shownStride=stride;
-        if(panelScale){flipScaled(iova,stride);return;}
+        // Another kind of picture needs more registers than two: never while an earlier flush may still take half of them.
+        if(scanUbwc && scanUbwc->active!=(twin!=nullptr))
+            for(unsigned waited=0;(mdp[kCtlFlush/4]&directFlush) && waited<20;++waited)IOSleep(1);
+        if(panelScale){flipScaled(iova,stride,twin,twinAt);return;}
         for(uint32_t i=0;i<directPipes;++i){mdp[(directVig[i]+0x14)/4]=iova;mdp[(directVig[i]+0x24)/4]=stride&0xffff;}
+        scanMode(twin,twinAt);
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=directFlush;
         __asm__ volatile("dsb sy" ::: "memory");
+    }
+    // Compressed scanout. Null unless one VIG pipe alone shows the picture. The lock guards pairs, known and what scanTwin reads; the GPU
+    // driver's lock may be held when it is taken, never the other way round.
+    struct ScanUbwc {
+        IOLock *lock;
+        native_scan_ubwc::Pairs pairs;
+        uint64_t known[kDirectSlots];                       // the slots' surfaces: only these can be shown compressed
+        IOMemoryMap *topMap;volatile uint32_t *top;
+        uint32_t w,h,setting,refused,errors,boot[native_scan_ubwc::kRegisters];
+        bool ready,active;                                  // active: the pipe's registers are a compressed picture's
+        uint32_t wrong;                                     // bit i: the check saw another picture with kCheckSetting[i]
+    };
+    ScanUbwc *scanUbwc;
+    void scanStart() {
+        unsigned setting=0;PE_parse_boot_argn("ubwc-scanout",&setting,sizeof(setting));
+        if(setting)native_scan_ubwc_setting=setting;
+        if(directPipes!=1 || directVig[0]>=0x24000)return;
+        ScanUbwc *s=static_cast<ScanUbwc *>(IOMallocZero(sizeof(ScanUbwc)));
+        if(!s)return;
+        if(!(s->lock=IOLockAlloc())){IOFree(s,sizeof(ScanUbwc));return;}
+        getDisplayDimensions(&s->w,&s->h);
+        if(panelScale){s->w=panelScale->src.w;s->h=panelScale->src.h;}
+        scanUbwc=s;scanPrepare();
+    }
+    bool scanGlobals(bool write) {                          // the display's own three registers; false: one does not hold its value
+        namespace nsu=native_scan_ubwc;
+        ScanUbwc &s=*scanUbwc;
+        const uint32_t want[3]={nsu::staticValue(s.setting),nsu::ctrl2Value(s.setting),nsu::kPrediction};
+        if(write)for(unsigned i=0;i<3;++i)s.top[nsu::kGlobalAt[i]/4]=want[i];
+        __asm__ volatile("dsb sy" ::: "memory");
+        for(unsigned i=0;i<3;++i)if(s.top[nsu::kGlobalAt[i]/4]!=want[i])return false;
+        return true;
+    }
+    // Before a flip: whether compressed pictures can be shown, checked and set up the first time after it is switched on.
+    void scanPrepare() {
+        namespace nsu=native_scan_ubwc;
+        ScanUbwc &s=*scanUbwc;volatile uint32_t *st=native_scan_ubwc_stats;
+        const uint32_t setting=native_scan_ubwc_setting;
+        if((setting&nsu::kOn) && !s.active && nsu::foundWrong(__atomic_load_n(&s.wrong,__ATOMIC_ACQUIRE),setting)) {
+            __atomic_store_n(&s.ready,false,__ATOMIC_RELEASE);st[0]=0xdead0008;return;   // until another value is asked for
+        }
+        if(!(setting&nsu::kOn) || s.refused || (s.ready && s.setting==setting) || s.active)return;
+        uint32_t refused=0;
+        do {
+            refused=0xdead0001;if(!&asteroids_safe_read32 || phase1)break;
+            refused=0xdead0002;
+            if(!s.topMap)s.topMap=mapRegisters(0xae00000,0x1000,0);
+            if(!s.topMap)break;
+            s.top=reinterpret_cast<volatile uint32_t *>(s.topMap->getVirtualAddress());
+            if(!s.setting) {
+                IOLog("NativeLegacyDisplay: UBWC SCAN reading the display's top registers\n");
+                uint32_t v[4]={};
+                if(&boot_reset_hold)boot_reset_hold=1;
+                bool read=!asteroids_safe_read32(s.top+nsu::kVersionAt/4,&v[0]);
+                for(unsigned i=0;i<3 && read;++i)read=!asteroids_safe_read32(s.top+nsu::kGlobalAt[i]/4,&v[1+i]);
+                if(&boot_reset_hold)boot_reset_hold=0;
+                for(unsigned i=0;i<4;++i)st[1+i]=v[i];
+                refused=0xdead0003;if(!read)break;
+                refused=0xdead0004;if(!nsu::versionKnown(v[0]) || v[1]==0xffffffff || v[2]==0xffffffff || v[3]==0xffffffff)break;
+                for(unsigned i=0;i<nsu::kRegisters;++i) {
+                    s.boot[i]=mdp[(directVig[0]+nsu::kOffset[i])/4];
+                    if(panelScale)for(unsigned k=0;k<native_panel_scale::kRegisters;++k)   // the scaler may be on already
+                        if(native_panel_scale::kOffset[k]==nsu::kOffset[i])s.boot[i]=panelScale->boot[k];
+                }
+                refused=0xdead0005;if(!nsu::formatKnown(s.boot[nsu::kFormat]) || (s.boot[nsu::kMode]&1))break;
+            }
+            s.setting=setting;
+            refused=0xdead0006;if(!scanGlobals(true))break;
+            refused=0;
+        } while(false);
+        if(refused)scanRefuse(refused);
+        else {if(st[0]!=2)st[0]=1;__atomic_store_n(&s.ready,true,__ATOMIC_RELEASE);}
+        IOLog("NativeLegacyDisplay: UBWC SCAN %s (code %x, setting %x, decoder %x, found %x %x %x, format %x)\n",refused?"REFUSED":"ready",
+              refused,setting,st[1],st[2],st[3],st[4],s.boot[nsu::kFormat]);
+    }
+    void scanRefuse(uint32_t code) {
+        scanUbwc->ready=false;native_scan_ubwc_stats[0]=code;
+        __atomic_store_n(&scanUbwc->refused,code,__ATOMIC_RELEASE);
+    }
+    void scanMissed(IOMemoryDescriptor *memory) {           // a frame goes the way of the copy: counted if only the twin has it
+        if(!scanUbwc)return;
+        IOByteCount length=0;
+        const uint64_t first=memory->getPhysicalSegment(0,&length,kIOMemoryMapperNone);
+        IOLockLock(scanUbwc->lock);
+        const native_scan_ubwc::Pair *p=scanUbwc->pairs.find(first);const bool missed=p && !p->linear;
+        IOLockUnlock(scanUbwc->lock);
+        if(missed)native_scan_ubwc_stats[10]=native_scan_ubwc_stats[10]+1;
+    }
+    void scanDrop(DirectSlot &slot) {
+        if(slot.twin)slot.twinMemory.drop(slot.twinMemory.object);
+        slot.twin=0;slot.twinAt=0;slot.twinMemory={};
+    }
+    void scanKnow(int k,uint64_t physical) {
+        if(!scanUbwc)return;
+        IOLockLock(scanUbwc->lock);scanUbwc->known[k]=physical;IOLockUnlock(scanUbwc->lock);
+    }
+    // The compressed picture to show for slot k, mapped behind its surface; null: the surface itself has the frame.
+    const native_scan_ubwc::Layout *scanPicture(int k) {
+        namespace nsu=native_scan_ubwc;
+        ScanUbwc &s=*scanUbwc;DirectSlot &d=directSlots[k];
+        nsu::Pair pair={};bool same=false,held=false;
+        IOLockLock(s.lock);
+        if(const nsu::Pair *p=s.pairs.find(d.physical))if(!p->linear) {
+            pair=*p;same=d.twin==pair.twin;
+            if(!same && s.ready && !pair.bad)held=pair.memory.hold(pair.memory.object);
+        }
+        IOLockUnlock(s.lock);
+        if(!pair.screen)return nullptr;
+        if(s.ready && !pair.bad && same && pair.layout.bytes==d.layout.bytes){d.layout=pair.layout;return &d.layout;}
+        // Never under the display's eyes: a slot that is on the screen keeps its pages.
+        const uint32_t need=(pair.layout.bytes+4095)/4096;
+        unsigned count=0;
+        if(held && k!=shownSlot && k!=pendingSlot && !pipeReads(k) && slotPages(d.memory,&count) && count+need<=8192 &&
+           pair.memory.pages(pair.memory.object,directPages+count,need)==need) {
+            scanDrop(d);                                    // first: a map that fails may have changed the table already
+            if(native_ufs_dpu_map(unsigned(k),directPages,count+need)==d.iova) {
+                d.twin=pair.twin;d.twinMemory=pair.memory;d.twinAt=d.iova+count*4096;d.layout=pair.layout;
+                return &d.layout;
+            }
+        }
+        if(held)pair.memory.drop(pair.memory.object);
+        IOLockLock(s.lock);s.pairs.refuse(d.physical);IOLockUnlock(s.lock);
+        native_scan_ubwc_stats[10]=native_scan_ubwc_stats[10]+1;
+        return nullptr;
+    }
+    // The pipe's registers for this kind of picture, with the flip's address and stride and before its flush.
+    void scanMode(const native_scan_ubwc::Layout *twin,uint32_t twinAt) {
+        namespace nsu=native_scan_ubwc;
+        if(!scanUbwc || (!twin && !scanUbwc->active))return;
+        ScanUbwc &s=*scanUbwc;volatile uint32_t *st=native_scan_ubwc_stats,*r=mdp+directVig[0]/4;
+        if(s.active) {
+            const uint32_t error=r[nsu::kErrorAt/4]&~nsu::kErrorClear;
+            if(error) {
+                st[11]=st[11]+1;st[12]=error;r[nsu::kErrorAt/4]=nsu::kErrorClear;
+                if(++s.errors==8)scanRefuse(0xdead0007);
+            }
+            if(!panelScale && (mdp[kIntrStatus/4]&kUnderrun)){mdp[kIntrClear/4]=kUnderrun;st[14]=st[14]+1;}
+        }
+        if(twin && s.active) {
+            r[nsu::kOffset[nsu::kFlagsAt]/4]=twinAt;r[nsu::kOffset[nsu::kFlagPitch]/4]=twin->flagPitch;
+        } else {
+            const bool scaler=panelScale && panelScale->active;
+            const uint32_t mode=scaler?panelScale->scaled[native_panel_scale::kPipeMode]:s.boot[nsu::kMode];
+            uint32_t v[nsu::kRegisters];
+            if(twin) {
+                if(!scanGlobals(false)){st[13]=st[13]+1;if(!scanGlobals(true))scanRefuse(0xdead0006);}
+                nsu::registers(*twin,twinAt,s.boot,mode,s.setting,v);
+                r[nsu::kErrorAt/4]=nsu::kErrorClear;
+                if(!panelScale)mdp[kIntrClear/4]=kUnderrun;
+            } else for(unsigned i=0;i<nsu::kRegisters;++i)v[i]=i==nsu::kMode?mode:s.boot[i];
+            // The scaler's own pixel extension is the same as a compressed picture's: with the scaler on it stays.
+            for(unsigned i=0;i<(twin || !scaler?nsu::kRegisters:nsu::kExtension);++i)r[nsu::kOffset[i]/4]=v[i];
+            s.active=twin!=nullptr;st[6]=st[6]+1;
+        }
+        if(twin){st[5]=st[5]+1;if(st[0]==1)st[0]=2;}
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void flipSlot(int k,uint32_t stride) {
+        DirectSlot &d=directSlots[k];
+        const native_scan_ubwc::Layout *twin=nullptr;
+        if(scanUbwc){scanPrepare();twin=scanPicture(k);}
+        d.scan=twin?d.twinAt+twin->pixels:d.iova;
+        pipeSlots.takes(1u<<k,flushPending());
+        flip(d.scan,twin?twin->pitch:stride,twin,d.twinAt);
+    }
+    // The next whole frame's signature from mixer 0.
+    bool scanSignature(uint32_t *value) {
+        namespace nsu=native_scan_ubwc;
+        volatile uint32_t *m=mdp+(nsu::kMixer+nsu::kMisrControl)/4;
+        m[0]=nsu::kMisrClear;__asm__ volatile("dsb sy" ::: "memory");
+        m[0]=nsu::kMisrStart;__asm__ volatile("dsb sy" ::: "memory");
+        for(unsigned waited=0;waited<50;++waited) {
+            IOSleep(1);
+            if((m[0]&(nsu::kMisrOn|nsu::kMisrDone))==(nsu::kMisrOn|nsu::kMisrDone)){*value=m[1];return true;}
+        }
+        return false;
+    }
+    bool scanLatched() {
+        for(unsigned waited=0;flushPending();++waited){if(waited==50)return false;IOSleep(1);}
+        return true;
+    }
+    // On the work loop, which it keeps for about a third of a second: no other frame can come between the steps.
+    uint32_t scanCheckNow(uint32_t *out) {
+        namespace nsu=native_scan_ubwc;
+        if(!scanUbwc || !scanUbwc->ready || scanUbwc->refused)return nsu::CheckUnavailable;
+        ScanUbwc &s=*scanUbwc;volatile uint32_t *st=native_scan_ubwc_stats,*error=mdp+(directVig[0]+nsu::kErrorAt)/4;
+        if((native_scan_ubwc_setting&nsu::kOn) || s.active)return nsu::CheckSwitchedOn;
+        if(!directOn || directBoot || shownSlot<0 || pendingSlot>=0 || !shownStride || !scanLatched() || !pipeReads(shownSlot))return nsu::CheckNoFrame;
+        const DirectSlot &d=directSlots[shownSlot];
+        const uint32_t stride=shownStride;
+        nsu::Layout l={};bool both=false;
+        IOLockLock(s.lock);
+        if(const nsu::Pair *p=s.pairs.find(d.physical))if(p->linear && !p->bad && d.twin && p->twin==d.twin && p->layout.bytes==d.layout.bytes){both=true;l=p->layout;}
+        IOLockUnlock(s.lock);
+        if(!both || d.scan!=d.iova)return nsu::CheckNoCopy;
+        for(unsigned i=0;i<4;++i)out[3+i]=mdp[0x15000/4+i];
+        out[7]=uint32_t(directClock);
+        uint32_t unused=0;
+        if(&boot_reset_hold)boot_reset_hold=1;
+        const bool read=!asteroids_safe_read32(mdp+(nsu::kMixer+nsu::kMisrControl)/4,&out[2]) &&
+                        !asteroids_safe_read32(mdp+(nsu::kMixer+nsu::kMisrControl)/4+1,&unused);
+        if(&boot_reset_hold)boot_reset_hold=0;
+        if(!read || out[2]==0xffffffff)return nsu::CheckRefused;
+        // Wrong values may cost decoder errors here: they do not count against the real frames.
+        const uint32_t setting=s.setting,errors=s.errors;uint32_t kept[16];
+        for(unsigned i=0;i<16;++i)kept[i]=st[i];
+        for(unsigned i=0;i<nsu::kCheckSteps;++i) {
+            uint32_t *step=out+nsu::kCheckHead+i*nsu::kCheckStep;
+            const bool twin=nsu::kCheckSetting[i]!=0;
+            step[0]=nsu::kCheckSetting[i];
+            if(twin && !s.refused) {                        // the global values change while a linear picture is on
+                if(s.active){flip(d.iova,stride);if(!scanLatched())continue;}
+                s.setting=nsu::kCheckSetting[i];s.errors=0;
+                if(!scanGlobals(true))continue;
+            } else if(twin)continue;
+            *error=nsu::kErrorClear;mdp[kIntrClear/4]=kUnderrun;
+            if(twin)flip(d.twinAt+l.pixels,l.pitch,&l,d.twinAt);
+            else flip(d.iova+(i==nsu::kCheckMoved?stride:0),stride);
+            if(!scanLatched())continue;
+            for(unsigned tries=0;tries<5 && step[1]!=2;++tries) {
+                uint32_t value=0;
+                if(!scanSignature(&value)){step[1]=0;break;}
+                step[1]=tries && value==step[2]?2:1;step[2]=value;
+            }
+            step[3]=*error&~nsu::kErrorClear;*error=nsu::kErrorClear;
+            step[4]=(mdp[kIntrStatus/4]&kUnderrun)!=0;
+        }
+        mdp[(nsu::kMixer+nsu::kMisrControl)/4]=nsu::kMisrClear;__asm__ volatile("dsb sy" ::: "memory");
+        mdp[(nsu::kMixer+nsu::kMisrControl)/4]=out[2]&~nsu::kMisrDone;
+        nsu::checkVerdicts(out);
+        // For good: another page may be equal only because nothing in it depends on the value.
+        __atomic_store_n(&s.wrong,s.wrong|nsu::checkWrong(out),__ATOMIC_RELEASE);
+        s.setting=setting;s.errors=errors;
+        if(!s.refused){for(unsigned i=0;i<16;++i)st[i]=kept[i];if(!scanGlobals(true))scanRefuse(0xdead0006);}
+        return nsu::CheckDone;
+    }
+    bool slotPages(IOMemoryDescriptor *memory,unsigned *count) {   // a surface's 4 KiB pages into directPages
+        *count=0;
+        for(IOByteCount offset=0;offset<memory->getLength();) {
+            IOByteCount length=0;
+            const addr64_t pa=memory->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+            if(!pa || (pa&0xfff) || !length)return false;
+            for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096)directPages[(*count)++]=pa+at;
+            offset+=length;
+        }
+        return true;
     }
     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
     int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
@@ -1011,31 +1283,26 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         int pick=-1;
         for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}
         for(unsigned k=0;k<kDirectSlots;++k) {
-            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || snapshotPin.isPinnedSlot(int(k)))continue;
+            if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==stagedSlot || pipeReads(int(k)) || snapshotPin.isPinnedSlot(int(k)))continue;
             if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
         }
         if(pick<0)return -1;
         DirectSlot &slot=directSlots[pick];
         if(slot.surface) {
+            scanDrop(slot);scanKnow(pick,0);
             slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
             native_legacy_direct[6]=native_legacy_direct[6]+1;
         }
         if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
-        unsigned count=0;bool ok=true;
-        for(IOByteCount offset=0;offset<memory->getLength() && ok;) {
-            IOByteCount length=0;
-            const addr64_t pa=memory->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
-            if(!pa || (pa&0xfff) || !length){ok=false;break;}
-            for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096)directPages[count++]=pa+at;
-            offset+=length;
-        }
+        unsigned count=0;const bool ok=slotPages(memory,&count);
         const uint32_t iova=ok?native_ufs_dpu_map(unsigned(pick),directPages,count):0;
         if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
         surface->retain();memory->retain();
         const uint64_t firstPa=count?directPages[0]:0;
         const uint64_t midPa=count?directPages[count/2]:0;
         const uint64_t lastPa=count?directPages[count-1]:0;
-        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};
+        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa,iova,0,0,{},{}};
+        scanKnow(pick,firstPa);
         native_legacy_direct[1]=native_legacy_direct[1]+1;
         return pick;
     }
@@ -1214,7 +1481,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         pendingE1=stagedE1;
         clearStaged();
         native_legacy_swap_stage(1);
-        flip(directSlots[slot].iova,stride);directBoot=false;
+        flipSlot(slot,stride);directBoot=false;
         native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
         if(phase1) {
             Phase1Write update;
@@ -1452,6 +1719,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         if(latchTimer)latchTimer->cancelTimeout();
         vsyncPllAnchor=0;
         if(phase1)lastConfirmedLatchUs=0;
+        pipeSlots.takes(0,flushPending());
         flip(bootIova,bootStride);directBoot=true;shownSlot=-1;
         native_legacy_direct[8]=native_legacy_direct[8]+1;
     }
@@ -1524,6 +1792,36 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         OSSafeReleaseNULL(vsyncTimer);vsyncArmed=false;
     }
 public:
+    // The compositor's GPU driver, before it commits a frame it has drawn into `twin`, or (flags) a copy of it to the surface. No surface: may
+    // it make compressed copies at all?
+    int scanTwin(const void *owner,uint64_t screen,uint64_t twin,const native_scan_ubwc::Memory *memory,const uint32_t *layout,uint32_t flags) {
+        namespace nsu=native_scan_ubwc;
+        ScanUbwc *s=scanUbwc;
+        const uint32_t setting=native_scan_ubwc_setting;
+        const bool on=(setting&nsu::kOn) && !(s && nsu::foundWrong(__atomic_load_n(&s->wrong,__ATOMIC_ACQUIRE),setting)),refused=!s || __atomic_load_n(&s->refused,__ATOMIC_ACQUIRE);
+        if(!screen && !(flags&nsu::kGone)) {
+            // A compositor's first message. An earlier one whose client could not be closed (a hung GPU) has left its pairs.
+            if(s){IOLockLock(s->lock);s->pairs.others(owner);IOLockUnlock(s->lock);}
+            return on && !refused?nsu::Show:nsu::Never;
+        }
+        if(!s)return nsu::Never;
+        if(flags&nsu::kGone){IOLockLock(s->lock);s->pairs.gone(owner);IOLockUnlock(s->lock);return nsu::Never;}
+        nsu::Layout l;memcpy(&l,layout,sizeof(l));
+        bool known=false;
+        IOLockLock(s->lock);
+        for(uint64_t p:s->known)known|=p==screen;
+        if(flags&nsu::kAsk){IOLockUnlock(s->lock);return known?nsu::Show:nsu::NotNow;}
+        const nsu::Answer a=s->pairs.tell(owner,screen,twin,*memory,l,flags,s->w,s->h,on && known && __atomic_load_n(&s->ready,__ATOMIC_ACQUIRE));
+        IOLockUnlock(s->lock);
+        if(!flags)native_scan_ubwc_stats[7+a]=native_scan_ubwc_stats[7+a]+1;
+        return refused && !flags?nsu::Never:a;
+    }
+    void scanCheck(uint32_t *out) {
+        struct Args {NativeLegacyDisplay *display;uint32_t *out;} args={this,out};
+        if(IOWorkLoop *loop=getWorkLoop())loop->runAction([](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+            Args *a=static_cast<Args *>(a0);a->out[0]=a->display->scanCheckNow(a->out);return kIOReturnSuccess;
+        },this,&args);
+    }
     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
     void gpuComplete(int status) {
         struct Args {NativeLegacyDisplay *display;int status;} args={this,status};
@@ -1805,7 +2103,7 @@ public:
                 }
                 noteScanTaken(request,directSlots[slot].memory);
                 native_legacy_swap_stage(1);
-                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
+                flipSlot(slot,uint32_t(sourceStride));directBoot=false;
                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
                 if(phase1) {
                     Phase1Write update;
@@ -1822,6 +2120,7 @@ public:
             native_legacy_direct[7]=native_legacy_direct[7]+1;
         }
         if(snapshotPin.deferFallbackKickIfActive())return;
+        scanMissed(memory);
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
@@ -2493,6 +2792,18 @@ extern "C" void native_legacy_direct_snapshot(void) {
     IOLockLock(lock);
     if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->snapshotLocked();
     IOLockUnlock(lock);
+}
+extern "C" int native_display_scan_twin(const void *owner,uint64_t screen,uint64_t twin,const native_scan_ubwc::Memory *memory,
+                                        const uint32_t *layout,uint32_t flags) {
+    NativeLegacyDisplay *display=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE);
+    return display?display->scanTwin(owner,screen,twin,memory,layout,flags):int(native_scan_ubwc::Never);
+}
+// kern.ubwc_scan_check on lab kernels; out has native_scan_ubwc::kCheckWords words, all 0. One caller at a time.
+extern "C" void native_display_scan_check(uint32_t *out) {
+    static uint32_t runs;
+    out[0]=native_scan_ubwc::CheckUnavailable;
+    if(NativeLegacyDisplay *display=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))display->scanCheck(out);
+    out[1]=++runs;
 }
 IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
 extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
