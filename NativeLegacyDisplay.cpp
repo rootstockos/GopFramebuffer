@@ -8,6 +8,7 @@
 #include "NativeGOPWire.h"
 #include "NativeHalfCodes.h"
 #include "NativeLatchSchedule.h"
+#include "NativePanelScale.h"
 #include "NativeScanReturn.h"
 #include "NativeSnapshotPin.h"
 #include "NativeTimedPresent.h"
@@ -67,6 +68,13 @@ extern "C" {volatile uint32_t native_legacy_surfaces[14];}
 // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
 // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
 extern "C" {volatile uint32_t native_legacy_direct[14]; volatile uint64_t native_legacy_last_display_wait;}
+// A picture of another size than the panel's (ui-points=<width in points>, off without it), resized by the display pipe's scaler:
+// [0] 0 not asked, 1 chosen, 2 on the panel, 0xdead000n refused (n: 1 not a size, 2 no direct scanout, 3 mapping, 4 the pipe is not as the
+// boot loader leaves it, 5 no scaler, 6 the display clock is too low); [1] picture and [2] panel (height<<16|width); [3] scaler version;
+// [4] display clock and [5] clock needed (kHz; [4]=0: not known); [6] frames through the scaler; [7] switches on or off; [8] display
+// underruns seen at a flip; [9] registers that read back differently after the first switch; [10] frames the CPU resized instead (after
+// 0xdead0004: the source and output size the pipe had).
+extern "C" {volatile uint32_t native_panel_scale_stats[11];}
 // Direct scanout v3 (40 u64, backward-compatible prefix [0..34] with v2):
 // [0]=3; [19..25] active confirmed intervals in units of period; [26..30] 5 paths;
 // [31] first confirmations; [32] rate changes; [33] invalid clock intervals;
@@ -333,6 +341,10 @@ extern "C" {volatile uint32_t native_legacy_formats[10];}
 static inline void countFormat(unsigned index) {native_legacy_formats[index]=native_legacy_formats[index]+1;}
 extern "C" uint32_t native_ufs_dpu_map(unsigned slot,const uint64_t *pages,unsigned count) __attribute__((weak_import));
 extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
+// Of the board, both optional: a load that reports an external abort (0: read) instead of ending in a panic, and the word that keeps the
+// board's watchdog from being pinged while such a load is out.
+extern "C" int asteroids_safe_read32(const volatile uint32_t *at,uint32_t *value) __attribute__((weak_import));
+extern "C" volatile uint32_t boot_reset_hold __attribute__((weak_import));
 static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
 {
     static OSObject *seen[4];
@@ -698,6 +710,120 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     static constexpr DirectPipe kPipes[8]={{0x4000,1u<<0},{0x6000,1u<<1},{0x8000,1u<<2},{0xa000,1u<<18},
                                            {0x24000,1u<<11},{0x26000,1u<<12},{0x28000,1u<<24},{0x2a000,1u<<25}};
     uint32_t directVig[8]={},directPipes=0,directFlush=0,bootIova=0,bootStride=0;
+    // ui-points: the picture's and the panel's size, the pipe and its registers with and without the scaler. Null (no initializer: IOKit
+    // objects are allocated zeroed) without the argument or after a refusal, and then nothing below differs from a display without it.
+    struct PanelScale {
+        native_panel_scale::Size src,panel;
+        uint32_t pipe,boot[native_panel_scale::kRegisters],scaled[native_panel_scale::kRegisters];
+        bool active,checked;
+    };
+    PanelScale *panelScale;
+    static constexpr uint32_t kIntrStatus=0x14,kIntrClear=0x18,kUnderrun=1u<<26;   // the display's interrupt status: INTF 1 (DSI 0) ran dry
+    static IOMemoryMap *mapRegisters(uint64_t at,uint64_t bytes,IOOptionBits more) {
+        IODeviceMemory *memory=IODeviceMemory::withRange(at,bytes);
+        IOMemoryMap *map=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache|more):nullptr;
+        OSSafeReleaseNULL(memory);return map;
+    }
+    // Decides, before the compositor learns the size, whether the pipe can resize the asked picture. Reads registers only. Any doubt keeps
+    // the panel's own size; the one question it lets pass is a display clock it cannot read.
+    void choosePanelScale(const PE_Video &video,native_panel_scale::Size *size) {
+        namespace nps=native_panel_scale;
+        unsigned points=0;
+        if(!PE_parse_boot_argn("ui-points",&points,sizeof(points)) || !points)return;
+        volatile uint32_t *st=native_panel_scale_stats;
+        unsigned scale=2,mode=0;uint32_t want=0x3;
+        PE_parse_boot_argn("offline-legacy-unit-scale",&scale,sizeof(scale));
+        PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));PE_parse_boot_argn("dpu-flush",&want,sizeof(want));
+        const nps::Size panel={uint32_t(video.v_width),uint32_t(video.v_height)};
+        nps::Size src=panel;
+        uint32_t pipe=0;for(const DirectPipe &k:kPipes)if(want==k.bit && k.offset<0x24000)pipe=k.offset;   // one VIG pipe alone
+        uint32_t refused=0;
+        IOMemoryMap *regs=nullptr,*clocks=nullptr;PanelScale *made=nullptr;
+        do {
+            refused=0xdead0001;if(!nps::canvas(points,scale,panel,&src))break;
+            st[1]=nps::pack(src.w,src.h);st[2]=nps::pack(panel.w,panel.h);
+            refused=0xdead0002;
+            if(mode<2 || !pipe || !&native_ufs_dpu_map || !&native_ufs_dpu_state || video.v_display!=1 || video.v_baseAddr>0xffffffffull)break;
+            for(unsigned waited=0;!native_ufs_dpu_state && waited<500;waited+=5)IOSleep(5);   // as startDirect
+            if(!(native_ufs_dpu_state>>31) || (native_ufs_dpu_state>>16)==0xdead)break;
+            refused=0xdead0003;
+            regs=mapRegisters(0xae01000,0x8f000,kIOMapReadOnly);clocks=mapRegisters(0xaf00000,0x9000,kIOMapReadOnly);
+            made=static_cast<PanelScale *>(IOMallocZeroData(sizeof(PanelScale)));
+            if(!regs || !clocks || !made)break;
+            const volatile uint32_t *r=reinterpret_cast<const volatile uint32_t *>(regs->getVirtualAddress())+pipe/4;
+            const volatile uint32_t *c=reinterpret_cast<const volatile uint32_t *>(clocks->getVirtualAddress());
+            for(unsigned i=0;i<nps::kRegisters;++i)made->boot[i]=r[nps::kOffset[i]/4];
+            refused=0xdead0004;st[9]=made->boot[nps::kSourceSize];st[10]=made->boot[nps::kOutputSize];   // for the log, if refused
+            if(r[0x14/4]!=uint32_t(video.v_baseAddr) || made->boot[nps::kSourceSize]!=st[2] || made->boot[nps::kOutputSize]!=st[2] ||
+               made->boot[nps::kSourceAt] || made->boot[nps::kOutputAt])break;
+            st[9]=0;st[10]=0;refused=0xdead0005;st[3]=r[0xa00/4];if(!st[3] || st[3]==0xffffffff)break;
+            // The display clock's generator (CFG at 0x806c) and its PLL 0 (L at 0x10, ALPHA at 0x14). Never written, and
+            // read only through the board's safe load. 0: unknown; all ones: the load was refused. Both go on, and the underruns are counted.
+            uint32_t clock[3]={};st[4]=0;
+            if(&asteroids_safe_read32) {
+                IOLog("NativeLegacyDisplay: UI SIZE reading the display clock\n");
+                if(&boot_reset_hold)boot_reset_hold=1;
+                const bool read=!asteroids_safe_read32(c+0x806c/4,&clock[0]) && !asteroids_safe_read32(c+0x10/4,&clock[1]) &&
+                                !asteroids_safe_read32(c+0x14/4,&clock[2]);
+                if(&boot_reset_hold)boot_reset_hold=0;
+                st[4]=read?nps::clockKHz(clock[0],clock[1],clock[2]):0xffffffff;
+            }
+            refused=0xdead0006;
+            const unsigned hz=native_legacy_refresh_hz();st[5]=nps::clockNeededKHz(src,panel,hz?hz:60);
+            if(st[4] && st[4]<st[5])break;
+            refused=0;
+            made->src=src;made->panel=panel;made->pipe=pipe;
+            nps::registers(src,panel,made->boot[nps::kPipeMode],r[0x30/4],made->scaled);
+        } while(false);
+        IOLog("NativeLegacyDisplay: UI SIZE %u points x%u: picture %ux%u on panel %ux%u: %s (code %x, scaler %x, display clock %u kHz, needs %u)\n",
+              points,scale,src.w,src.h,panel.w,panel.h,refused?"REFUSED, panel size kept":"on",refused,st[3],st[4],st[5]);
+        OSSafeReleaseNULL(regs);OSSafeReleaseNULL(clocks);
+        if(refused) {
+            st[0]=refused;if(made)IOFreeData(made,sizeof(PanelScale));
+            return;
+        }
+        panelScale=made;st[0]=1;*size=src;
+    }
+    // The flip with a scaler: the picture's frames through it, the boot loader's memory (panel size) without it.
+    void flipScaled(uint32_t iova,uint32_t stride) {
+        namespace nps=native_panel_scale;
+        PanelScale &s=*panelScale;volatile uint32_t *st=native_panel_scale_stats;
+        const bool want=iova!=bootIova,change=want!=s.active;
+        const uint32_t p=s.pipe/4;
+        if(mdp[kIntrStatus/4]&kUnderrun) {mdp[kIntrClear/4]=kUnderrun;if(st[7])st[8]=st[8]+1;}
+        nps::frame(iova,stride,change?(want?s.scaled:s.boot):nullptr,want==(s.src.h>s.panel.h),
+                   [&](unsigned at,uint32_t value){mdp[p+at/4]=value;});
+        __asm__ volatile("dsb sy" ::: "memory");
+        if(change) {
+            s.active=want;st[7]=st[7]+1;
+            if(want && !s.checked) {
+                s.checked=true;st[0]=2;
+                for(unsigned i=0;i<nps::kRegisters;++i)if(mdp[p+nps::kOffset[i]/4]!=s.scaled[i])st[9]=st[9]+1;
+            }
+        }
+        if(want)st[6]=st[6]+1;
+        mdp[kCtlFlush/4]=directFlush;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    // The CPU's resize (nearest pixel), for a frame the pipe does not take: slow, but never a black screen.
+    bool copyScaled(volatile void *dst,uint64_t dstStride,const uint8_t *src,uint64_t srcBytes,uint64_t srcStride,bool half) {
+        namespace nps=native_panel_scale;
+        const nps::Size from=panelScale->src,to=panelScale->panel;
+        if(srcStride<uint64_t(from.w)*(half?8:4) || srcStride*(from.h-1)+uint64_t(from.w)*(half?8:4)>srcBytes)return false;
+        uint32_t *row=static_cast<uint32_t *>(IOMallocData(size_t(from.w)*4));
+        if(!row)return false;
+        bool ok=true;
+        for(uint32_t y=0;y<to.h && ok;++y) {
+            const uint8_t *in=src+srcStride*nps::nearest(y,from.h,to.h);
+            if(half)ok=convertHalfRows(row,uint64_t(from.w)*4,uint64_t(from.w)*4,in,uint64_t(from.w)*8,uint64_t(from.w)*8,from.w,1);
+            else memcpy(row,in,size_t(from.w)*4);
+            volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+            for(uint32_t x=0;x<to.w && ok;++x)out[x]=row[nps::nearest(x,from.w,to.w)];
+        }
+        IOFreeData(row,size_t(from.w)*4);
+        native_panel_scale_stats[10]=native_panel_scale_stats[10]+1;
+        return ok;
+    }
     static void fenceWakeCallback(void *ctx) {
         auto *d=static_cast<NativeLegacyDisplay *>(ctx);
         if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);
@@ -815,6 +941,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
             if(!d->directOn || d->directBoot || d->shownSlot<0 || !d->bootMapping || !d->shownStride)return kIOReturnSuccess;
             IOMemoryDescriptor *source=d->directSlots[d->shownSlot].memory;
             PE_Video video={};uint32_t width=0,height=0;d->getDisplayDimensions(&width,&height);
+            if(d->panelScale){width=d->panelScale->panel.w;height=d->panelScale->panel.h;}
             if(!source || PE_current_console(&video) || video.v_baseAddr!=d->bootMapping->getPhysicalAddress() ||
                video.v_width!=width || video.v_height!=height || video.v_rowBytes<uint64_t(width)*4)return kIOReturnSuccess;
             if(!d->snapshotPin.begin(d->shownSlot,source))return kIOReturnSuccess;
@@ -834,6 +961,17 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         uint8_t *out=reinterpret_cast<uint8_t *>(args.bootMap->getVirtualAddress());
         const uint64_t outLen=args.bootMap->getLength();
         const uint64_t rowBytes=uint64_t(args.width)*4;
+        if(panelScale) {
+            const native_panel_scale::Size from=panelScale->src;
+            uint32_t *row=static_cast<uint32_t *>(IOMallocData(size_t(from.w)*4));
+            for(uint32_t y=0;row && y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y) {
+                const uint64_t at=uint64_t(native_panel_scale::nearest(y,from.h,args.height))*args.srcStride;
+                if(args.source->readBytes(at,row,uint64_t(from.w)*4)!=uint64_t(from.w)*4)break;
+                volatile uint32_t *to=reinterpret_cast<volatile uint32_t *>(out+uint64_t(y)*args.dstRowBytes);
+                for(uint32_t x=0;x<args.width;++x)to[x]=row[native_panel_scale::nearest(x,from.w,args.width)];
+            }
+            if(row)IOFreeData(row,size_t(from.w)*4);
+        } else
         for(uint32_t y=0;y<args.height && uint64_t(y+1)*args.dstRowBytes<=outLen;++y)
             if(args.source->readBytes(uint64_t(y)*args.srcStride,out+uint64_t(y)*args.dstRowBytes,rowBytes)!=rowBytes)break;
         auto endAction=[](OSObject *owner,void *,void *,void *,void *)->IOReturn {
@@ -861,6 +999,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
     }
     void flip(uint32_t iova,uint32_t stride) {
         shownStride=stride;
+        if(panelScale){flipScaled(iova,stride);return;}
         for(uint32_t i=0;i<directPipes;++i){mdp[(directVig[i]+0x14)/4]=iova;mdp[(directVig[i]+0x24)/4]=stride&0xffff;}
         __asm__ volatile("dsb sy" ::: "memory");
         mdp[kCtlFlush/4]=directFlush;
@@ -1580,6 +1719,7 @@ public:
             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
             PE_Video blank={};
             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+            if(panelScale){bw=panelScale->panel.w;bh=panelScale->panel.h;}
             uint64_t blankLength=(uint64_t)bw*bh*4;
             if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
                blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
@@ -1608,6 +1748,7 @@ public:
         IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
         PE_Video video={};
         uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+        const uint32_t panelWidth=panelScale?panelScale->panel.w:width,panelHeight=panelScale?panelScale->panel.h:height;
         uint64_t length=(uint64_t)width*height*4;
         uint64_t sourceStride=native_legacy_surface_stride(surface);
         uint64_t allocation=native_legacy_surface_allocation(surface);
@@ -1615,8 +1756,8 @@ public:
            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
            PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
-           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+           video.v_width!=panelWidth || video.v_height!=panelHeight || video.v_depth!=32 || video.v_rotate ||
+           !native_legacy_surface_bounds(panelWidth,panelHeight,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
         }
         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
@@ -1684,7 +1825,7 @@ public:
         directToBoot();
         noteScanTaken(request,&scanBlank);
         stat(7);note(7,-1,request);
-        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+        if(!gpuBypass && !panelScale && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
             native_legacy_swap_stage(1);countFormat(half?7:6);
             obsPath(half?3:2);
@@ -1706,6 +1847,18 @@ public:
             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
         }
         flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+        if(panelScale) {
+            const bool done=native_legacy_prepare_scanout() &&
+                copyScaled(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),video.v_rowBytes,
+                           reinterpret_cast<const uint8_t *>(source->getVirtualAddress()),source->getLength(),sourceStride,half);
+            __asm__ volatile("dsb sy" ::: "memory");
+            OSSafeReleaseNULL(source);
+            if(!done){native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+            shadowValid=false;transferred=true;countFormat(half?9:8);obsPath(half?5:4);
+            native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+            finishTransfer(request,false,mach_absolute_time());
+            return;
+        }
         if(half) {
             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
@@ -2108,12 +2261,14 @@ public:
         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                    mapping->getLength()==video.v_rowBytes*video.v_height;
         if(valid) {
-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
+            native_panel_scale::Size size={(uint32_t)video.v_width,(uint32_t)video.v_height};
+            choosePanelScale(video,&size);
+            installBootDimensions(size.w,size.h);
             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
-            valid=width==video.v_width && height==video.v_height;
+            valid=width==size.w && height==size.h;
             if(valid) {
                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
+                valid=native_legacy_gop_mapping_observed(this,bootMapping,(uint32_t)video.v_width,(uint32_t)video.v_height);
 #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
                 if(valid)valid=installDefaultSurface(width,height);
