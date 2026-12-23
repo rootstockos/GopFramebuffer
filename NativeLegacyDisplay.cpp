@@ -358,6 +358,9 @@ extern "C" volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
 // board's watchdog from being pinged while such a load is out.
 extern "C" int asteroids_safe_read32(const volatile uint32_t *at,uint32_t *value) __attribute__((weak_import));
 extern "C" volatile uint32_t boot_reset_hold __attribute__((weak_import));
+// Of the board, optional: the compositor asks for a power state of the display (0), and within about 1 ms, that was for on (1), some 200 ms before
+// the first brightness. On the compositor's thread, so it may not wait.
+extern "C" void native_display_powered(uint32_t on) __attribute__((weak_import));
 static void noteSurface(OSObject *surface,IOMemoryDescriptor *memory)
 {
     static OSObject *seen[4];
@@ -1902,6 +1905,20 @@ public:
         OriginalLegacyStateRequest request={1,0,0,1,1,{}};
         applyStateRequest(&request,false);
     }
+#if defined(NATIVE_LEGACY_POWER_REQUEST) && NATIVE_LEGACY_POWER_REQUEST
+    // The compositor's power request does not get as far as the family's state: request_power_change refuses it with 0xe00002c7, because the family's
+    // flag for that (byte 140) is cleared at start and set by nobody in this port. So neither setPowerState nor applyStateRequest hears of it.
+    // What does arrive is a question that only request_power_change asks, for either direction, and after a request for on the compositor's
+    // question for the current digital mode (kind 0x41). Both keep the family's own answers.
+    bool isSecondExternal() override {
+        if(primary && &native_display_powered)native_display_powered(0);
+        return IOMobileFramebufferLegacy::isSecondExternal();
+    }
+    IOReturn getBlock(void *client,uint32_t kind,uint32_t argument,const uint64_t *more,uint32_t count,void *answer,uint32_t size) override {
+        if(kind==0x41 && primary && &native_display_powered)native_display_powered(1);
+        return IOMobileFramebufferLegacy::getBlock(client,kind,argument,more,count,answer,size);
+    }
+#endif
     bool start(IOService *provider) override {
         unsigned observe=0;
         phase1=PE_parse_boot_argn("phase1-obs",&observe,sizeof observe) && observe==1;
