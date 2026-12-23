@@ -817,7 +817,10 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         PanelScale &s=*panelScale;volatile uint32_t *st=native_panel_scale_stats;
         const bool want=iova!=bootIova,change=want!=s.active;
         const uint32_t p=s.pipe/4;
-        if(mdp[kIntrStatus/4]&kUnderrun) {mdp[kIntrClear/4]=kUnderrun;if(st[7])st[8]=st[8]+1;}
+        if(mdp[kIntrStatus/4]&kUnderrun) {
+            mdp[kIntrClear/4]=kUnderrun;if(st[7])st[8]=st[8]+1;
+            if(scanUbwc && scanUbwc->active)native_scan_ubwc_stats[14]=native_scan_ubwc_stats[14]+1;   // scanMode counts without a scaler only
+        }
         nps::frame(iova,stride,change?(want?s.scaled:s.boot):nullptr,want==(s.src.h>s.panel.h),
                    [&](unsigned at,uint32_t value){mdp[p+at/4]=value;});
         __asm__ volatile("dsb sy" ::: "memory");

@@ -57,6 +57,15 @@ int main() {
     const uint32_t size=2392u<<16|1080;
     const uint32_t hand[kRegisters]={0,0x10a00000,0,128,0x800236ff,0x03010002,0x80000001,0x40000000,0x00040087,0,0,size,0,0,size,0,0,size};
     for(unsigned i=0;i<kRegisters;++i)CHECK(v[i]==hand[i]);
+    // The same by hand for 390 points at 3x, with the scaler: 1170x2592.
+    CHECK(native_panel_scale::canvas(390,3,panel,&s) && s.w==1170 && s.h==2592);
+    const Layout l390=layout(1170,2592);
+    CHECK(l390.pitch==4864 && l390.flagPitch==128 && l390.pixels==0x15000 && l390.bytes==0xc1b000);
+    uint32_t scaled390[native_panel_scale::kRegisters];native_panel_scale::registers(s,panel,0,0x236ff,scaled390);
+    registers(l390,0x10b00000,boot,scaled390[native_panel_scale::kPipeMode],1,v);
+    const uint32_t size390=2592u<<16|1170;
+    const uint32_t hand390[kRegisters]={0,0x10b00000,0,128,0x800236ff,0x03010002,0x80000001,0x40000000,0x00040087,0,0,size390,0,0,size390,0,0,size390};
+    for(unsigned i=0;i<kRegisters;++i)CHECK(v[i]==hand390[i]);
     // With the scaler on, its mode bits stay and its pixel extension is what a compressed picture has anyway.
     CHECK(native_panel_scale::canvas(428,3,panel,&s));
     uint32_t scaled[native_panel_scale::kRegisters];native_panel_scale::registers(s,panel,0,0x236ff,scaled);
