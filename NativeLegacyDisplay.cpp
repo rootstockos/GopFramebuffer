@@ -9,6 +9,7 @@
 #include "NativeHalfCodes.h"
 #include "NativeLatchSchedule.h"
 #include "NativePanelScale.h"
+#include "NativePictureTime.h"
 #include "NativeScanUbwc.h"
 #include "NativeScanReturn.h"
 #include "NativeSnapshotPin.h"
@@ -83,6 +84,10 @@ extern "C" {volatile uint32_t native_panel_scale_stats[11];}
 // shown, [8] not now, [9] never; [10] frames that showed the surface's older picture; [11] flips that found a decoder error and [12] the last
 // one; [13] global registers found changed; [14] underruns while on (without the scaler, which counts its own); [15] snapshots refused.
 extern "C" {volatile uint32_t native_scan_ubwc_setting,native_scan_ubwc_stats[16];}
+// Picture times for iOS (NativePictureTime.h): the setting in microseconds, from the boot argument picture-time or a lab image's sysctl, 0 off.
+// Stats: [0] clients that asked for reports and [1] that ended them; [2] reports sent; [3] of these without a latch seen; [4] refused by the
+// client's queue and [5] the last error; [6] the last report's age (us).
+extern "C" {volatile uint32_t native_picture_time_us,native_picture_time_stats[7];}
 // Direct scanout v3 (40 u64, backward-compatible prefix [0..34] with v2):
 // [0]=3; [19..25] active confirmed intervals in units of period; [26..30] 5 paths;
 // [31] first confirmations; [32] rate changes; [33] invalid clock intervals;
@@ -457,6 +462,12 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t dep
 // copyProperties reads all three, hasValidScore tests the byte, 26C5035r).
 static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
 static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
+#endif
+#if defined(NATIVE_LEGACY_PICTURE_TIME) && NATIVE_LEGACY_PICTURE_TIME
+// iOS: the family's swap-info sender (bound by the build) and this kernel's own async result sender, as on macOS above.
+extern "C" void native_legacy_swap_info_dispatch(void *display,void *blob);
+IOReturn nativeSendAsyncResult(io_user_reference_t *reference,IOReturn result,io_user_reference_t *args,UInt32 count,IOOptionBits options)
+    __asm("__ZN12IOUserClient28sendAsyncResult64WithOptionsEPyiS0_jj");
 #endif
 class NativeLegacyDisplay;
 static NativeLegacyDisplay *gDirectDisplay=nullptr;
@@ -1582,10 +1593,14 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),flush,ns,shownSlot,pendingSlot);
         const bool pending=(flush&directFlush)!=0, late=ns>=50000000ull;
         if(pending && !late){armLatchTimer(false);return;}
-        if(native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot) {
+        const bool overshot=native_latch::finishLatch(gopVsyncPll,pending,late,latchNow,vsyncPllAnchor,latchCoarseWake)==native_latch::LatchOutcome::CoarseOvershoot;
+        if(overshot) {
             ++latchCoarseOvershoots;
             __atomic_store_n(&native_legacy_latch_stats[2],latchCoarseOvershoots,__ATOMIC_RELAXED);
         }
+#if !(defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS)
+        if(overshot || late)pictureInexact=latchNow;   // seen some time after the panel took it: no phase for collectCompletionReports
+#endif
         if(late)native_legacy_direct[3]=native_legacy_direct[3]+1;
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(!pending) {
@@ -1778,6 +1793,11 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
         nanoseconds_to_absolutetime(150000ull,&latchPollAbs);
         if(vsyncInterval && vsyncPllMaxSlew>vsyncInterval/4)vsyncPllMaxSlew=vsyncInterval/4;
         vsyncHz=hz;vsyncTimer=timer;native_legacy_vsync_observed(4,hz);
+#if defined(NATIVE_LEGACY_PICTURE_TIME) && NATIVE_LEGACY_PICTURE_TIME
+        unsigned pictureTime=0;PE_parse_boot_argn("picture-time",&pictureTime,sizeof(pictureTime));
+        if(pictureTime<=native_picture_time::kMostUs)native_picture_time_us=pictureTime;
+        else IOLog("NativeLegacyDisplay: picture-time=%u refused, the most is %u us\n",pictureTime,native_picture_time::kMostUs);
+#endif
         // A client may already have registered: arm under the gate, like the registration does.
         loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
             static_cast<NativeLegacyDisplay *>(owner)->armVsync();return kIOReturnSuccess;
@@ -2236,6 +2256,7 @@ public:
     // Hands the pending head to the unchanged family's completion. Leaves transferred alone: the callers decide when the next frame may go.
     uint64_t pendingSwapTime;    // no initializer: IOKit objects are zero-allocated
     uint64_t pendingSwapAbsTime; // mach_absolute_time for relbufinfo_notify_dispatch
+    bool pendingSwapCopied;      // the time is the copy's end, not the panel's latch
     bool retireSwap(const OriginalLegacySwapRequest *request,bool force,uint64_t confirmedTime=0) {
         unsigned retire=0,cpuPresent=0;
         PE_parse_boot_argn("offline-legacy-retire",&retire,sizeof(retire));
@@ -2271,7 +2292,10 @@ public:
     void finishTransfer(const OriginalLegacySwapRequest *request,bool force=false,uint64_t confirmedTime=0) {
         // Only after the real copy and store barrier: select the actual pending head and let the unchanged family release it and wake
         // waiters. This reports memory scanout completion, not a panel vblank or hardware fence.
-        if(!retireSwap(request,force,confirmedTime))return;
+        pendingSwapCopied=true;
+        const bool retired=retireSwap(request,force,confirmedTime);
+        pendingSwapCopied=false;
+        if(!retired)return;
         // The unchanged family has retired this generation and released its current reference. Permit the next independently validated
         // single pending frame. Keep the latch set while completion can reenter this method, and whenever retirement remains disabled.
         transferred=false;
@@ -2363,6 +2387,61 @@ public:
         native_legacy_swap_info_dispatch(this,&info);
         return kIOReturnSuccess;
     }
+    static bool legacyFrameInfoEnabled() {
+        static int cached=-1;
+        if(cached<0) {
+            static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-frame-info";
+            unsigned v=1;PE_parse_boot_argn(kArg,&v,sizeof v);
+            cached=(v!=0)?1:0;
+        }
+        return cached!=0;
+    }
+    // No factory calibration or CRC on a GOP scanout.
+    IOReturn factoryPortal(void *,task_t) override {return kIOReturnUnsupported;}
+    IOReturn executeFactoryConfigurations() override {return kIOReturnUnsupported;}
+    IOReturn notifyCrcReady(uint32_t) override {return kIOReturnSuccess;}
+#elif defined(NATIVE_LEGACY_PICTURE_TIME) && NATIVE_LEGACY_PICTURE_TIME
+    // iOS: the same slot and the same report as on macOS above, with the time CoreAnimation is to start its frames at. The family sends it to
+    // the clients that asked (doSwapInfoNotify below). Nothing is sent before a client has asked, which none can while the setting is 0.
+    struct SwapInfo {uint32_t swapID,pad;uint64_t words[5];};
+    static_assert(sizeof(SwapInfo)==48,"IOMobileFramebufferLegacy::SwapInfoBlob");
+    native_picture_time::Reference pictureReference;   // no initializers: IOKit objects are allocated zeroed (see validatedAt)
+    uint64_t pictureInexact;  // the last latch that was seen late (latchTick); the PLL does not lock onto it either
+    uint32_t pictureTimeUs;   // the last setting that was not 0: a client that gets reports needs one for every frame until it is gone
+    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *count,uint32_t) override {
+        // The original completion helper passes null optional outputs and ignores this IOReturn.
+        if(count)*count=0;
+        if(const uint32_t us=native_picture_time_us)pictureTimeUs=us;
+        const void *client=nullptr;memcpy(&client,reinterpret_cast<const unsigned char *>(this)+kLegacySwapInfoClients,sizeof(client));
+        if(!client || !pictureTimeUs || !vsyncInterval)return kIOReturnUnsupported;
+        const unsigned char *swap=nullptr;memcpy(&swap,reinterpret_cast<const unsigned char *>(this)+kLegacyCurrentSwap,sizeof(swap));
+        uint32_t dropped=0;
+        if(swap)memcpy(&dropped,swap+kRequestDropReasons,4);
+        if(!swap || dropped)return kIOReturnUnsupported;
+        uint64_t after=0;nanoseconds_to_absolutetime(pictureTimeUs*1000ull,&after);
+        const uint64_t now=mach_absolute_time(),latched=pendingSwapCopied || pendingSwapTime==pictureInexact?0:pendingSwapTime;
+        const uint64_t time=pictureReference.report(latched,vsyncInterval,after,now);
+        SwapInfo info={};info.swapID=swapID;
+        // The framework converts from continuous to absolute time, as on macOS (_kern_egest_timestamp, 24A446).
+        info.words[0]=native_timed_present::continuousTime(time,now,mach_continuous_time());
+        memcpy(&info.words[2],swap+kRequestSwapInfoA,8);
+        uint32_t second=0;memcpy(&second,swap+kRequestSwapInfoB,4);info.words[3]=second;
+        uint64_t age=0;absolutetime_to_nanoseconds(now-time,&age);
+        native_picture_time_stats[2]=native_picture_time_stats[2]+1;
+        if(!latched)native_picture_time_stats[3]=native_picture_time_stats[3]+1;
+        native_picture_time_stats[6]=uint32_t(age/1000);
+        native_legacy_swap_info_dispatch(this,&info);
+        return kIOReturnSuccess;
+    }
+#else
+    IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
+        // The original completion helper passes null optional outputs and
+        // ignores this IOReturn. GOP exposes no hardware completion telemetry.
+        if(count)*count=0;
+        return kIOReturnUnsupported;
+    }
+#endif
+#if (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || (defined(NATIVE_LEGACY_PICTURE_TIME) && NATIVE_LEGACY_PICTURE_TIME)
     // The client's async result: the mask, the swap ID and each word the mask asks for (word 1 is the time since its previous
     // notification), as 64-bit values or, with mask bit 31, 32-bit halves; at most 12 values.
     IOReturn doSwapInfoNotify(void *request,const void *blob) override {
@@ -2385,6 +2464,9 @@ public:
         const IOReturn sendErr=nativeSendAsyncResult(reinterpret_cast<io_user_reference_t *>(r+kNotifyAsyncReference),kIOReturnSuccess,args,count,
                                                      kIOUserNotifyOptionCanDrop);
         if(sendErr)native_legacy_c2_stats[6]=(uint32_t)sendErr;
+#if defined(NATIVE_LEGACY_PICTURE_TIME) && NATIVE_LEGACY_PICTURE_TIME
+        if(sendErr){native_picture_time_stats[4]=native_picture_time_stats[4]+1;native_picture_time_stats[5]=(uint32_t)sendErr;}
+#endif
         return sendErr;
     }
     // Swap info notifications (type 3) keep their word mask in the request; the display has no other notification type.
@@ -2398,19 +2480,7 @@ public:
     // base IOMobileFramebufferLegacy::finfo_support_io_shared_queue (slot 461) returns true and
     // skips setAsyncReference64(), which leaves kNotifyAsyncReference zeroed.
     bool finfoSupportIOSharedQueue() override {return false;}
-    static bool legacyFrameInfoEnabled() {
-        static int cached=-1;
-        if(cached<0) {
-            static const char kArg[] __attribute__((section("__DATA_CONST,__const")))="legacy-frame-info";
-            unsigned v=1;PE_parse_boot_argn(kArg,&v,sizeof v);
-            cached=(v!=0)?1:0;
-        }
-        return cached!=0;
-    }
-    // No factory calibration or CRC on a GOP scanout; reset type-3 notify mask & last_time on unsubscribe
-    // so re-subscription starts with delta == 0 and no stale mask persists.
-    IOReturn factoryPortal(void *,task_t) override {return kIOReturnUnsupported;}
-    IOReturn executeFactoryConfigurations() override {return kIOReturnUnsupported;}
+    // Reset the type-3 notify mask and last time on unsubscribe, so that a new subscription starts with delta 0 and no stale mask.
     IOReturn setFrameInfoNotificationState(void *request,bool enable) override {
         if(!enable && request) {
             auto r=static_cast<unsigned char *>(request);
@@ -2418,15 +2488,10 @@ public:
             memcpy(r+kNotifyMask,&zeroMask,4);
             memcpy(r+kNotifyLastTime,&zeroTime,8);
         }
+#if defined(NATIVE_LEGACY_PICTURE_TIME) && NATIVE_LEGACY_PICTURE_TIME
+        native_picture_time_stats[enable?0:1]=native_picture_time_stats[enable?0:1]+1;
+#endif
         return kIOReturnSuccess;
-    }
-    IOReturn notifyCrcReady(uint32_t) override {return kIOReturnSuccess;}
-#else
-    IOReturn collectCompletionReports(uint32_t,void *,uint32_t *count,uint32_t) override {
-        // The original completion helper passes null optional outputs and
-        // ignores this IOReturn. GOP exposes no hardware completion telemetry.
-        if(count)*count=0;
-        return kIOReturnUnsupported;
     }
 #endif
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -2525,8 +2590,12 @@ public:
         native_legacy_c2_stats[0]=native_legacy_c2_stats[0]+1;
         if(!count || !key || !mask)return kIOReturnBadArgument;
         *count=0;*mask=0;bzero(key,64);
+#if (defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS) || (defined(NATIVE_LEGACY_PICTURE_TIME) && NATIVE_LEGACY_PICTURE_TIME)
 #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
         if(!legacyFrameInfoEnabled())return kIOReturnUnsupported;
+#else
+        if(!native_picture_time_us || !vsyncInterval)return kIOReturnUnsupported;   // iOS: only with picture-time
+#endif
         static const char kKeys[3][24] __attribute__((section("__DATA_CONST,__const")))={
             "Presentation_time",
             "Presentation_delta",
